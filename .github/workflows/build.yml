@@ -11,7 +11,7 @@ on:
         default: kernel_pixel_6.1
       kernel_branch:
         type: string
-        default: "17"
+        default: "17-qpr2"
       device_names:
         type: string
         default: ""
@@ -21,6 +21,12 @@ on:
       ksu_ref:
         type: string
         default: "v3.4.2"
+      susfs:
+        type: boolean
+        default: false
+      susfs_ref:
+        type: string
+        default: "a660a45bb3c41394d62a91b505e003f0ee6c59f5"
       artifacts:
         type: string
         default: ""
@@ -95,14 +101,22 @@ jobs:
         working-directory: kernel/aosp
         run: |
           set -euo pipefail
-          ref="${{ inputs.ksu_ref }}"
-          [ -n "$ref" ] || ref="v3.4.2"
-          echo "KernelSU-Next ref: $ref"
-          # Pin the integration script to the same release tag as the source.
-          setup_url="https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/v3.4.2/kernel/setup.sh"
-          curl -LSs "$setup_url" | bash -s "$ref"
+          if [ "${{ inputs.susfs }}" = "true" ]; then
+            ref="${{ inputs.ksu_ref }}"
+            [ -n "$ref" ] || ref="ca03c0f9b08dbf74694f3f5480bb39c9df3c43f2"
+            echo "KernelSU-Next (pershoot SUSFS) ref: $ref"
+            setup_url="https://raw.githubusercontent.com/pershoot/KernelSU-Next/${ref}/kernel/setup.sh"
+            curl -LSs "$setup_url" | bash -s "$ref"
+          else
+            ref="${{ inputs.ksu_ref }}"
+            [ -n "$ref" ] || ref="v3.4.2"
+            echo "KernelSU-Next ref: $ref"
+            # Pin the integration script to the same release tag as the source.
+            setup_url="https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/v3.4.2/kernel/setup.sh"
+            curl -LSs "$setup_url" | bash -s "$ref"
+          fi
           test -d KernelSU-Next/.git || { echo "KernelSU-Next checkout not found"; exit 1; }
-          expected="$(git -C KernelSU-Next rev-parse "$ref^{commit}")" \
+          expected="$(git -C KernelSU-Next rev-parse "$ref^{commit}" 2>/dev/null || git -C KernelSU-Next rev-parse "origin/$ref^{commit}")" \
             || { echo "unknown KernelSU-Next ref: $ref"; exit 1; }
           actual="$(git -C KernelSU-Next rev-parse HEAD)"
           [ "$actual" = "$expected" ] \
@@ -112,6 +126,11 @@ jobs:
             || { echo "drivers/Makefile was not patched"; exit 1; }
           grep -q 'source "drivers/kernelsu/Kconfig"' drivers/Kconfig \
             || { echo "drivers/Kconfig was not patched"; exit 1; }
+
+          # Soften Kbuild guard if present during mrproper before defconfig sets CONFIG_KSU_SUSFS
+          if [ -f drivers/kernelsu/Kbuild ] && grep -q 'KernelSU requires either CONFIG_KPROBES' drivers/kernelsu/Kbuild; then
+            sed -i 's/\$(error "KernelSU requires either CONFIG_KPROBES=y or CONFIG_KSU/\$(warning "KernelSU requires either CONFIG_KPROBES=y or CONFIG_KSU/' drivers/kernelsu/Kbuild
+          fi
 
           DEFCONFIG="arch/arm64/configs/gki_defconfig"
           apply_config() {
@@ -130,6 +149,20 @@ jobs:
           configs='CONFIG_KSU=y
           CONFIG_MODULE_SIG_ALL=y
           CONFIG_MODULE_SIG_KEY="certs/signing_key.pem"'
+          if [ "${{ inputs.susfs }}" = "true" ]; then
+            configs="$configs
+          CONFIG_KSU_SUSFS=y
+          CONFIG_KSU_SUSFS_SUS_PATH=y
+          CONFIG_KSU_SUSFS_SUS_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_KSTAT=y
+          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+          CONFIG_KSU_SUSFS_ENABLE_LOG=y
+          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+          CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+          CONFIG_KSU_SUSFS_SUS_MAP=y
+          CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+          CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y"
+          fi
           while IFS= read -r line; do apply_config "$line"; done <<< "$configs"
 
           grep -q '^CONFIG_KSU=y' "$DEFCONFIG" \
@@ -149,6 +182,79 @@ jobs:
           grep -q '^POST_DEFCONFIG_CMDS=""' build.config.gki \
             || { echo "failed to disable check_defconfig"; exit 1; }
           git diff --stat
+
+      - name: Apply SUSFS patches
+        if: ${{ inputs.susfs }}
+        working-directory: kernel/aosp
+        run: |
+          set -euo pipefail
+          SUSFS_DIR="$RUNNER_TEMP/susfs4ksu"
+          SUSFS_REF="${{ inputs.susfs_ref }}"
+          [ -n "$SUSFS_REF" ] || SUSFS_REF="a660a45bb3c41394d62a91b505e003f0ee6c59f5"
+          rm -rf "$SUSFS_DIR"
+          git clone https://gitlab.com/simonpunk/susfs4ksu.git -b gki-android14-6.1 "$SUSFS_DIR"
+          if [ "$SUSFS_REF" != "gki-android14-6.1" ]; then
+            git -C "$SUSFS_DIR" checkout -q "$SUSFS_REF"
+          fi
+          echo "SUSFS checkout: $(git -C "$SUSFS_DIR" rev-parse --short HEAD)"
+
+          # Pershoot's 3 KernelSU-Next coexistence commits (verified on 6.1; skip any already merged)
+          git -C "$SUSFS_DIR" -c user.name=github-actions -c user.email=github-actions@github.com \
+            fetch https://gitlab.com/pershoot/susfs4ksu.git \
+              c295ff24c3108934d1ed800510d62a8724ee2925 \
+              08cbf196246bfec6844beaaf89073a5b49df2895 \
+              2e6b9936e3ab100c21b76f708f1076f95112836e
+          for sha in \
+            c295ff24c3108934d1ed800510d62a8724ee2925 \
+            08cbf196246bfec6844beaaf89073a5b49df2895 \
+            2e6b9936e3ab100c21b76f708f1076f95112836e; do
+            if git -C "$SUSFS_DIR" merge-base --is-ancestor "$sha" HEAD 2>/dev/null; then
+              echo "Skipping already-merged pershoot commit $sha"
+            else
+              git -C "$SUSFS_DIR" -c commit.gpgsign=false -c user.name=github-actions -c user.email=github-actions@github.com \
+                cherry-pick "$sha"
+            fi
+          done
+
+          cp "$SUSFS_DIR/kernel_patches/fs/"* fs/
+          cp "$SUSFS_DIR/kernel_patches/include/linux/"* include/linux/
+
+          # Guard credential helpers with __maybe_unused
+          sed -i 's/^static struct cred \*susfs_switch_to_ksu_domain(void) {/static struct cred * __maybe_unused susfs_switch_to_ksu_domain(void) {/' fs/susfs.c
+          sed -i 's/^static void susfs_restore_creds(struct cred \*orig_cred) {/static void __maybe_unused susfs_restore_creds(struct cred *orig_cred) {/' fs/susfs.c
+
+          PATCH_FILE="$SUSFS_DIR/kernel_patches/50_add_susfs_in_gki-android14-6.1.patch"
+          if ! patch -p1 --fuzz=3 < "$PATCH_FILE"; then
+            echo "=== SUSFS PATCH REJECTS ==="
+            for rej in $(find . -name '*.rej' | sort); do
+              echo "--- $rej ---"
+              cat "$rej"
+            done
+            exit 1
+          fi
+
+          # Fix fanotify_fdinfo 2-arg vs 3-arg mismatch when CONFIG_FANOTIFY=y
+          python3 - <<'PY'
+          import re
+          p = "fs/notify/fdinfo.c"
+          src = open(p, encoding="utf-8").read()
+          if re.search(r"static void show_fdinfo\(struct seq_file \*m, struct file \*f,\s*\n\s*void \(\*show\)\(struct seq_file \*m,\s*\n\s*struct fsnotify_mark \*mark,\s*\n\s*struct file \*file\)\)", src):
+              src = re.sub(
+                  r"static void fanotify_fdinfo\(struct seq_file \*m, struct fsnotify_mark \*mark\)",
+                  "static void fanotify_fdinfo(struct seq_file *m, struct fsnotify_mark *mark,\n\t\t\t     struct file *file)",
+                  src,
+                  count=1,
+              )
+              open(p, "w", encoding="utf-8").write(src)
+              print("Widened fanotify_fdinfo() to 3 args")
+          PY
+
+          # VMA_PAD_START fallback if missing
+          if grep -q 'VMA_PAD_START(' fs/proc/task_mmu.c && ! grep -qE '#include <linux/pgsize_migration(_inline)?\.h>|define VMA_PAD_START' fs/proc/task_mmu.c; then
+            sed -i '1a #ifndef VMA_PAD_START\n#define VMA_PAD_START(vma) ((vma)->vm_end)\n#endif' fs/proc/task_mmu.c
+          fi
+
+          git status --short
 
       - name: Apply Kleaf module signing patches
         run: python3 scripts/kernel-patches.py kernel
@@ -248,6 +354,10 @@ jobs:
             || { echo "CONFIG_MODULE_SIG_FORCE is not enabled"; exit 1; }
           grep -q '^CONFIG_MODULE_SIG_ALL=y' "$config" \
             || { echo "CONFIG_MODULE_SIG_ALL is not enabled"; exit 1; }
+          if [ "${{ inputs.susfs }}" = "true" ]; then
+            grep -q '^CONFIG_KSU_SUSFS=y' "$config" \
+              || { echo "CONFIG_KSU_SUSFS is not enabled in final .config"; exit 1; }
+          fi
 
           unsigned=0
           for f in out/${{ inputs.device }}/dist/*.ko; do
@@ -315,6 +425,64 @@ jobs:
           } > "$GITHUB_WORKSPACE/artifacts/install.sh"
           chmod +x "$GITHUB_WORKSPACE/artifacts/install.sh"
           cat "$GITHUB_WORKSPACE/artifacts/install.sh"
+
+          cat > "$GITHUB_WORKSPACE/artifacts/flash-windows.ps1" <<'PS1EOF'
+          $ErrorActionPreference = 'Stop'
+          $dir = $PSScriptRoot
+          $fb = (Get-Command fastboot -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1)
+          if (-not $fb) {
+            $fallback = Join-Path $env:LOCALAPPDATA 'Android\Sdk\platform-tools\fastboot.exe'
+            if (Test-Path $fallback) { $fb = $fallback } else { throw 'fastboot.exe not found in PATH or Android SDK platform-tools.' }
+          }
+
+          function Wait-Fastboot {
+            for ($i = 0; $i -lt 30; $i++) {
+              if (((& $fb devices) -join "`n") -match 'fastboot') { return }
+              Start-Sleep -Seconds 1
+            }
+            throw 'Timed out waiting for fastboot device.'
+          }
+
+          Wait-Fastboot
+          & $fb devices
+
+          $ErrorActionPreference = 'Continue'
+          & $fb oem disable-verification
+          $ErrorActionPreference = 'Stop'
+
+          $initBoot = Join-Path $dir 'stock_init_boot.img'
+          if (Test-Path $initBoot) {
+            Write-Host 'Flashing stock_init_boot.img (removing Magisk if present)...'
+            & $fb flash init_boot $initBoot
+            if ($LASTEXITCODE -ne 0) { throw 'init_boot flash failed' }
+          }
+
+          foreach ($p in @('boot', 'dtbo', 'vendor_kernel_boot')) {
+            $img = Join-Path $dir "$p.img"
+            if (Test-Path $img) {
+              & $fb flash $p $img
+              if ($LASTEXITCODE -ne 0) { throw "$p flash failed" }
+            }
+          }
+
+          $hasDlkm = (Test-Path (Join-Path $dir 'system_dlkm.img')) -or (Test-Path (Join-Path $dir 'vendor_dlkm.img'))
+          if ($hasDlkm) {
+            & $fb reboot fastboot
+            Start-Sleep -Seconds 3
+            Wait-Fastboot
+            foreach ($p in @('system_dlkm', 'vendor_dlkm')) {
+              $img = Join-Path $dir "$p.img"
+              if (Test-Path $img) {
+                & $fb flash $p $img
+                if ($LASTEXITCODE -ne 0) { throw "$p flash failed" }
+              }
+            }
+          }
+
+          Write-Host 'Done! Rebooting into Android...'
+          & $fb reboot
+          PS1EOF
+          sed -i 's/^          //' "$GITHUB_WORKSPACE/artifacts/flash-windows.ps1"
 
       - name: Build AnyKernel3 package
         if: ${{ inputs.anykernel }}
@@ -453,7 +621,7 @@ jobs:
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ksu-${{ env.KSU_TAG }}-${{ inputs.device }}-${{ github.run_number }}
+          name: ksu-${{ env.KSU_TAG }}${{ inputs.susfs && '-susfs' || '' }}-${{ inputs.device }}-${{ github.run_number }}
           if-no-files-found: error
           retention-days: 30
           path: artifacts/

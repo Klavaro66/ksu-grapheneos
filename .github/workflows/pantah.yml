@@ -3,6 +3,11 @@ name: Build pantah (Pixel 7 / 7 Pro)
 on:
   workflow_dispatch:
     inputs:
+      kernel_branch:
+        description: GrapheneOS kernel_pixel_6.1 branch
+        type: string
+        required: false
+        default: "17-qpr2"
       lto:
         description: LTO mode
         type: choice
@@ -11,11 +16,15 @@ on:
           - full
           - none
         default: thin
+      susfs:
+        description: Include SUSFS (uses pershoot/KernelSU-Next dev-susfs)
+        type: boolean
+        default: true
       ksu_ref:
-        description: KernelSU-Next tag/commit (empty = v3.4.2)
+        description: KernelSU-Next tag/commit/branch (empty = auto)
         type: string
         required: false
-        default: "v3.4.2"
+        default: ""
       anykernel:
         description: Bundle an AnyKernel3 flashable zip
         type: boolean
@@ -33,7 +42,9 @@ jobs:
     uses: ./.github/workflows/build.yml
     with:
       device: pantah
+      kernel_branch: ${{ inputs.kernel_branch || '17-qpr2' }}
       device_names: pantah cheetah panther
       lto: ${{ inputs.lto || 'thin' }}
-      ksu_ref: ${{ inputs.ksu_ref || 'v3.4.2' }}
-      anykernel: ${{ inputs.anykernel || false }}
+      susfs: ${{ inputs.susfs }}
+      ksu_ref: ${{ inputs.ksu_ref }}
+      anykernel: ${{ inputs.anykernel }}

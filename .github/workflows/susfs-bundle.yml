@@ -1,0 +1,314 @@
+name: Build & Release GrapheneOS SUSFS All-in-One Bundle (Pixel 6-9a / 10a)
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: Target Pixel kernel family (hardware-tested ONLY on pantah / Pixel 7; other 6.1 Pixels are untested)
+        type: choice
+        options:
+          - pantah
+          - raviole
+          - bluejay
+          - lynx
+          - shusky
+          - akita
+          - caimito
+          - comet
+          - tegu
+          - stallion
+        default: pantah
+      kernel_branch:
+        description: Override GrapheneOS kernel_pixel_6.1 branch (empty = 17-qpr2, or 17-qpr2-stallion for stallion)
+        type: string
+        required: false
+        default: ""
+      ksu_ref:
+        description: pershoot/KernelSU-Next commit or branch (default = verified pinned SHA; type dev-susfs for latest)
+        type: string
+        required: false
+        default: "ca03c0f9b08dbf74694f3f5480bb39c9df3c43f2"
+      susfs_ref:
+        description: simonpunk/susfs4ksu commit or branch (default = verified pinned SHA; type gki-android14-6.1 for latest)
+        type: string
+        required: false
+        default: "a660a45bb3c41394d62a91b505e003f0ee6c59f5"
+      lto:
+        description: LTO mode
+        type: choice
+        options:
+          - thin
+          - full
+          - none
+        default: thin
+      include_companion_modules:
+        description: Bundle companion modules (susfs4ksu, meta-mm, NeoZygisk, Vector, HMA-OSS)
+        type: boolean
+        default: true
+      publish_release:
+        description: Publish a GitHub Release with OTA guide and checksums
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: susfs-bundle-${{ inputs.device }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      device: ${{ steps.map.outputs.device }}
+      device_names: ${{ steps.map.outputs.device_names }}
+      kernel_branch: ${{ steps.map.outputs.kernel_branch }}
+      ksu_ref: ${{ steps.map.outputs.ksu_ref }}
+      susfs_ref: ${{ steps.map.outputs.susfs_ref }}
+    steps:
+      - id: map
+        env:
+          DEVICE: ${{ inputs.device }}
+          BRANCH_OVERRIDE: ${{ inputs.kernel_branch }}
+          KSU_REF_IN: ${{ inputs.ksu_ref }}
+          SUSFS_REF_IN: ${{ inputs.susfs_ref }}
+        run: |
+          set -euo pipefail
+          case "$DEVICE" in
+            raviole)  names="raviole oriole raven" ;;
+            bluejay)  names="bluejay" ;;
+            pantah)   names="pantah cheetah panther" ;;
+            lynx)     names="lynx" ;;
+            shusky)   names="shusky husky shiba" ;;
+            akita)    names="akita" ;;
+            caimito)  names="caimito tokay caiman komodo" ;;
+            comet)    names="comet" ;;
+            tegu)     names="tegu" ;;
+            stallion) names="stallion" ;;
+            *) echo "Unsupported 6.1 device: $DEVICE" >&2; exit 1 ;;
+          esac
+
+          if [ -n "$BRANCH_OVERRIDE" ]; then
+            branch="$BRANCH_OVERRIDE"
+          elif [ "$DEVICE" = "stallion" ]; then
+            branch="17-qpr2-stallion"
+          else
+            branch="17-qpr2"
+          fi
+
+          ksu_ref="${KSU_REF_IN:-ca03c0f9b08dbf74694f3f5480bb39c9df3c43f2}"
+          susfs_ref="${SUSFS_REF_IN:-a660a45bb3c41394d62a91b505e003f0ee6c59f5}"
+
+          echo "device=$DEVICE" >> "$GITHUB_OUTPUT"
+          echo "device_names=$names" >> "$GITHUB_OUTPUT"
+          echo "kernel_branch=$branch" >> "$GITHUB_OUTPUT"
+          echo "ksu_ref=$ksu_ref" >> "$GITHUB_OUTPUT"
+          echo "susfs_ref=$susfs_ref" >> "$GITHUB_OUTPUT"
+          echo "Resolved: device=$DEVICE names='$names' branch=$branch ksu_ref=$ksu_ref susfs_ref=$susfs_ref"
+
+  kernel:
+    needs: resolve
+    uses: ./.github/workflows/build.yml
+    with:
+      device: ${{ needs.resolve.outputs.device }}
+      kernel_repo: kernel_pixel_6.1
+      kernel_branch: ${{ needs.resolve.outputs.kernel_branch }}
+      device_names: ${{ needs.resolve.outputs.device_names }}
+      lto: ${{ inputs.lto || 'thin' }}
+      ksu_ref: ${{ needs.resolve.outputs.ksu_ref }}
+      susfs: true
+      susfs_ref: ${{ needs.resolve.outputs.susfs_ref }}
+      anykernel: true
+
+  bundle:
+    needs: [resolve, kernel]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TARGET_DEVICE: ${{ needs.resolve.outputs.device }}
+      TARGET_NAMES: ${{ needs.resolve.outputs.device_names }}
+      TARGET_BRANCH: ${{ needs.resolve.outputs.kernel_branch }}
+      KSU_REF: ${{ needs.resolve.outputs.ksu_ref }}
+      SUSFS_REF: ${{ needs.resolve.outputs.susfs_ref }}
+    steps:
+      - name: Checkout repo (for OTA guide and avbroot helper scripts)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Download built kernel artifact
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ksu-*
+          path: kernel-dist
+
+      - name: Prepare kernel bundle
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets/kernel-stage release-assets/modules
+          kdir="$(find kernel-dist -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+          test -n "$kdir"
+          KSU_VER="$(cat "$kdir/version.txt")"
+          echo "KSU_VER=$KSU_VER" >> "$GITHUB_ENV"
+
+          cp "$kdir"/*.img "$kdir/install.sh" "$kdir/flash-windows.ps1" release-assets/kernel-stage/
+          chmod +x release-assets/kernel-stage/install.sh
+          cp scripts/patch-ota-avbroot.ps1 scripts/patch-ota-avbroot.sh release-assets/kernel-stage/
+          chmod +x release-assets/kernel-stage/patch-ota-avbroot.sh
+          if [ -f docs/OTA-UPDATE-GUIDE.md ]; then
+            cp docs/OTA-UPDATE-GUIDE.md release-assets/kernel-stage/
+          fi
+
+          if [ -f "$kdir/AnyKernel3-${TARGET_DEVICE}.zip" ]; then
+            cp "$kdir/AnyKernel3-${TARGET_DEVICE}.zip" "release-assets/AnyKernel3-${TARGET_DEVICE}.zip"
+          fi
+
+          (
+            cd release-assets/kernel-stage
+            sha256sum *.img install.sh flash-windows.ps1 patch-ota-avbroot.ps1 patch-ota-avbroot.sh > SHA256SUMS.txt
+            zip -r9 "$GITHUB_WORKSPACE/release-assets/${TARGET_DEVICE}-ksu-susfs-images.zip" .
+          )
+
+      - name: Package matching SUSFS module + fetch companion modules
+        if: ${{ inputs.include_companion_modules }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          MOD_DIR="$GITHUB_WORKSPACE/release-assets/modules"
+          mkdir -p "$MOD_DIR"
+
+          # 1. Package working susfs4ksu WebUI module (sidex15@44ed418) + exact matching simonpunk ksu_susfs_arm64 binary
+          SUSFS_SRC="$RUNNER_TEMP/susfs4ksu"
+          SUSFS_WEBUI="$RUNNER_TEMP/susfs4ksu-webui"
+          rm -rf "$SUSFS_SRC" "$SUSFS_WEBUI"
+          git clone https://gitlab.com/simonpunk/susfs4ksu.git -b gki-android14-6.1 "$SUSFS_SRC"
+          if [ "$SUSFS_REF" != "gki-android14-6.1" ]; then
+            git -C "$SUSFS_SRC" checkout -q "$SUSFS_REF"
+          fi
+          SUSFS_SHA="$(git -C "$SUSFS_SRC" rev-parse --short HEAD)"
+          echo "SUSFS_SHA=$SUSFS_SHA" >> "$GITHUB_ENV"
+
+          git clone https://github.com/sidex15/susfs4ksu-module.git -b v1.5.2+ "$SUSFS_WEBUI"
+          git -C "$SUSFS_WEBUI" checkout -q 44ed418e486bdad4a0edfc016dc72e69a6c1be91
+          cp "$SUSFS_SRC/ksu_module_susfs/tools/ksu_susfs_arm64" "$SUSFS_WEBUI/tools/ksu_susfs_arm64"
+          chmod 755 "$SUSFS_WEBUI/tools/ksu_susfs_arm64"
+          sed -i "s/^version=.*/version=v2.4.0-${SUSFS_SHA}-webui/" "$SUSFS_WEBUI/module.prop"
+          # Strip fastboot oem disable-verification artifacts & unlocked device_state from spoofed /proc/bootconfig
+          python3 - "$SUSFS_WEBUI/boot-completed.sh" <<'PY'
+          import sys
+          p = sys.argv[1]
+          src = open(p, encoding="utf-8").read()
+          target = '\t\t\t$mntfolder/bootconfig'
+          replacement = (
+              "\t\t\t-e '/androidboot\\.verifiedbooterror/d' \\\n"
+              "\t\t\t-e '/androidboot\\.verifyerrorpart/d' \\\n"
+              "\t\t\t-e 's|androidboot\\.vbmeta\\.device_state[[:space:]]*=[[:space:]]*\"unlocked\"|androidboot.vbmeta.device_state = \"locked\"|g' \\\n"
+              "\t\t\t$mntfolder/bootconfig"
+          )
+          assert target in src, "Expected bootconfig sed target not found in boot-completed.sh"
+          open(p, "w", encoding="utf-8").write(src.replace(target, replacement, 1))
+          PY
+          sh -n "$SUSFS_WEBUI/boot-completed.sh"
+          grep -q 'verifiedbooterror' "$SUSFS_WEBUI/boot-completed.sh"
+          (
+            cd "$SUSFS_WEBUI"
+            zip -rq9 "$MOD_DIR/ksu_module_susfs-webui-v2.4.0-${SUSFS_SHA}.zip" . \
+              -x '.git/*' '.github/*' '.gitignore' 'README.md' 'LICENSE'
+          )
+
+          fetch_release_asset() {
+            local repo="$1"
+            local pattern="$2"
+            local endpoint="${3:-releases/latest}"
+            local json url fname
+            json="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${repo}/${endpoint}" 2>/dev/null || true)"
+            if [ -z "$json" ]; then
+              echo "::warning::GitHub API request failed for $repo ($endpoint); skipping."
+              return 0
+            fi
+            url="$(printf '%s' "$json" \
+              | jq -r --arg pat "$pattern" '.assets[]? | select(.name | test($pat)) | .browser_download_url' \
+              | head -n 1)"
+            if [ -n "$url" ] && [ "$url" != "null" ]; then
+              fname="$(basename "$url")"
+              echo "Downloading $repo -> $fname"
+              curl -fsSL -o "$MOD_DIR/$fname" "$url" || echo "::warning::Download failed for $fname"
+            else
+              echo "::warning::Could not find asset matching '$pattern' in $repo ($endpoint)"
+            fi
+          }
+
+          # 2. Official Magic Mount metamodule (avoids meta-overlayfs system/vendor bootloop)
+          fetch_release_asset "KernelSU-Modules-Repo/meta-mm" '^meta-magic_mount-.*-release\.zip$'
+
+          # 3. NeoZygisk (GrapheneOS 17 QPR2 PR #191 CI build)
+          fetch_release_asset "Klavaro66/NeoZygisk" '^NeoZygisk-.*-release\.zip$' 'releases/tags/v2.4-303-grapheneos-17-qpr2'
+
+          # 4. Vector (Xposed)
+          fetch_release_asset "JingMatrix/Vector" '^Vector-.*-Release\.zip$'
+
+          # 5. HMA-OSS (Zygisk)
+          fetch_release_asset "frknkrc44/HMA-OSS" '^HMA-OSS-ZYGISK-.*-release\.zip$'
+
+          (
+            cd "$MOD_DIR"
+            sha256sum *.zip > SHA256SUMS.txt
+            zip -rq9 "$GITHUB_WORKSPACE/release-assets/companion-modules-bundle.zip" .
+          )
+          ls -lh "$GITHUB_WORKSPACE/release-assets"
+
+      - name: Upload combined workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ needs.resolve.outputs.device }}-susfs-bundle-${{ env.KSU_VER }}-${{ github.run_number }}
+          retention-days: 30
+          path: |
+            release-assets/*.zip
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${TARGET_DEVICE}-susfs-${KSU_VER}-$(date -u +%Y%m%d)-${GITHUB_RUN_NUMBER}"
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+          TEST_NOTE="Hardware-tested on Pixel 7 (\`panther\`) with an **unlocked bootloader**."
+          if [ "$TARGET_DEVICE" != "pantah" ]; then
+            TEST_NOTE="Built with the same \`kernel_pixel_6.1\` + SUSFS pipeline used on Pixel 7 (\`panther\`), but **untested on \`${TARGET_DEVICE}\` hardware**; keep stock images ready to roll back."
+          fi
+          cat > "$NOTES_FILE" <<EOF
+          ## GrapheneOS + KernelSU-Next + SUSFS Bundle (\`${TARGET_DEVICE}\`: ${TARGET_NAMES})
+
+          > **Transparency note:** This is a personal DIY fork/template, not an officially maintained distribution. There is no long-term maintenance or support guarantee. Fork the repo to run your own builds and inspect the workflow before flashing.
+
+          - **Testing status:** ${TEST_NOTE}
+          - **GrapheneOS kernel:** \`kernel_pixel_6.1\`, branch \`${TARGET_BRANCH}\`
+          - **KernelSU-Next:** \`pershoot/KernelSU-Next\` (\`${KSU_REF}\`, UAPI v7)
+          - **SUSFS:** \`simonpunk/susfs4ksu\` (\`${SUSFS_SHA:-$SUSFS_REF}\`) + pershoot coexistence patches
+          - **Module signing:** \`CONFIG_MODULE_SIG_FORCE=y\` and \`CONFIG_MODULE_SIG_ALL=y\` verified (0 unsigned \`.ko\`)
+
+          ### Important: Manager APK (UAPI v7)
+          Because \`pershoot/KernelSU-Next\` \`dev-susfs\` uses **UAPI v7**, install a matching **UAPI v7 \`dev\` Manager APK** from [KernelSU-Next Actions (`Build Manager CI`, branch `dev`)](https://github.com/KernelSU-Next/KernelSU-Next/actions?query=branch%3Adev+is%3Asuccess) instead of stable \`v3.4.2\` (UAPI v5).
+
+          ### Included Assets
+          - \`${TARGET_DEVICE}-ksu-susfs-images.zip\`: signed kernel images, \`install.sh\`, \`flash-windows.ps1\` (unlocked bootloader), \`patch-ota-avbroot.ps1\` / \`patch-ota-avbroot.sh\` (locked bootloader local helper, untested on locked hardware), \`OTA-UPDATE-GUIDE.md\`, \`SHA256SUMS.txt\`
+          - \`AnyKernel3-${TARGET_DEVICE}.zip\`: flashable AnyKernel3 package (unlocked bootloader only)
+          - \`companion-modules-bundle.zip\` (if enabled): matching \`ksu_module_susfs\`, \`meta-mm\` (Magic Mount), \`NeoZygisk\` (GrapheneOS 17 QPR2 PR #191), \`Vector\`, \`HMA-OSS\`
+
+          ---
+          EOF
+          sed -i 's/^          //' "$NOTES_FILE"
+          if [ -f docs/OTA-UPDATE-GUIDE.md ]; then
+            cat docs/OTA-UPDATE-GUIDE.md >> "$NOTES_FILE"
+          fi
+
+          gh release create "$TAG" \
+            --repo "${{ github.repository }}" \
+            --title "$TAG" \
+            --notes-file "$NOTES_FILE" \
+            release-assets/*.zip

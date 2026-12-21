@@ -1,0 +1,322 @@
+name: Build Locked-Bootloader avbroot Signed OTA (Fork + Own Keys)
+
+on:
+  workflow_dispatch:
+    inputs:
+      codename:
+        description: Exact Pixel device codename for GrapheneOS OTA download
+        type: choice
+        options:
+          - panther
+          - cheetah
+          - oriole
+          - raven
+          - bluejay
+          - lynx
+          - shiba
+          - husky
+          - akita
+          - tokay
+          - caiman
+          - komodo
+          - comet
+          - tegu
+          - stallion
+        default: panther
+      ota_channel:
+        description: GrapheneOS release channel (ignored if ota_build is set)
+        type: choice
+        options:
+          - stable
+          - beta
+          - alpha
+        default: stable
+      ota_build:
+        description: Optional exact GrapheneOS build ID (leave empty for latest on ota_channel)
+        type: string
+        required: false
+        default: ""
+      kernel_branch:
+        description: Override GrapheneOS kernel_pixel_6.1 branch (empty = auto)
+        type: string
+        required: false
+        default: ""
+      ksu_ref:
+        description: pershoot/KernelSU-Next commit or branch (default = verified pinned SHA)
+        type: string
+        required: false
+        default: "ca03c0f9b08dbf74694f3f5480bb39c9df3c43f2"
+      susfs_ref:
+        description: simonpunk/susfs4ksu commit or branch (default = verified pinned SHA)
+        type: string
+        required: false
+        default: "a660a45bb3c41394d62a91b505e003f0ee6c59f5"
+      lto:
+        description: LTO mode
+        type: choice
+        options:
+          - thin
+          - full
+          - none
+        default: thin
+      publish_release:
+        description: Publish signed OTA to a GitHub Release on your fork
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: susfs-avbroot-ota-${{ inputs.codename }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      codename: ${{ steps.map.outputs.codename }}
+      device: ${{ steps.map.outputs.device }}
+      device_names: ${{ steps.map.outputs.device_names }}
+      kernel_branch: ${{ steps.map.outputs.kernel_branch }}
+      ota_build: ${{ steps.map.outputs.ota_build }}
+      ksu_ref: ${{ steps.map.outputs.ksu_ref }}
+      susfs_ref: ${{ steps.map.outputs.susfs_ref }}
+    steps:
+      - name: Verify required signing secrets exist (fail fast before 30m kernel build)
+        env:
+          SECRET_KEY_AVB: ${{ secrets.KEY_AVB }}
+          SECRET_KEY_OTA: ${{ secrets.KEY_OTA }}
+          SECRET_CERT_OTA: ${{ secrets.CERT_OTA }}
+          PASSPHRASE_AVB: ${{ secrets.PASSPHRASE_AVB }}
+          PASSPHRASE_OTA: ${{ secrets.PASSPHRASE_OTA }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for v in SECRET_KEY_AVB SECRET_KEY_OTA SECRET_CERT_OTA PASSPHRASE_AVB PASSPHRASE_OTA; do
+            if [ -z "${!v}" ]; then
+              echo "::error::Missing required repository secret: ${v#SECRET_}"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            echo "Add KEY_AVB, KEY_OTA, CERT_OTA, PASSPHRASE_AVB, and PASSPHRASE_OTA in your fork's Settings > Secrets and variables > Actions." >&2
+            exit 1
+          fi
+
+      - id: map
+        env:
+          CODENAME: ${{ inputs.codename }}
+          CHANNEL: ${{ inputs.ota_channel }}
+          OTA_BUILD_IN: ${{ inputs.ota_build }}
+          BRANCH_OVERRIDE: ${{ inputs.kernel_branch }}
+          KSU_REF_IN: ${{ inputs.ksu_ref }}
+          SUSFS_REF_IN: ${{ inputs.susfs_ref }}
+        run: |
+          set -euo pipefail
+          case "$CODENAME" in
+            oriole|raven)         dev="raviole";  names="raviole oriole raven" ;;
+            bluejay)              dev="bluejay";  names="bluejay" ;;
+            panther|cheetah)      dev="pantah";   names="pantah cheetah panther" ;;
+            lynx)                 dev="lynx";     names="lynx" ;;
+            shiba|husky)          dev="shusky";   names="shusky husky shiba" ;;
+            akita)                dev="akita";    names="akita" ;;
+            tokay|caiman|komodo)  dev="caimito";  names="caimito tokay caiman komodo" ;;
+            comet)                dev="comet";    names="comet" ;;
+            tegu)                 dev="tegu";     names="tegu" ;;
+            stallion)             dev="stallion"; names="stallion" ;;
+            *) echo "Unsupported codename: $CODENAME" >&2; exit 1 ;;
+          esac
+
+          if [ -n "$BRANCH_OVERRIDE" ]; then
+            branch="$BRANCH_OVERRIDE"
+          elif [ "$dev" = "stallion" ]; then
+            branch="17-qpr2-stallion"
+          else
+            branch="17-qpr2"
+          fi
+
+          if [ -n "$OTA_BUILD_IN" ]; then
+            ota_build="$OTA_BUILD_IN"
+          else
+            meta="$(curl -fsSL "https://releases.grapheneos.org/${CODENAME}-${CHANNEL}")"
+            ota_build="$(printf '%s\n' "$meta" | awk 'NR==1 {print $1}')"
+            test -n "$ota_build" || { echo "Failed to resolve latest GrapheneOS build for ${CODENAME}-${CHANNEL}" >&2; exit 1; }
+          fi
+
+          ksu_ref="${KSU_REF_IN:-ca03c0f9b08dbf74694f3f5480bb39c9df3c43f2}"
+          susfs_ref="${SUSFS_REF_IN:-a660a45bb3c41394d62a91b505e003f0ee6c59f5}"
+
+          echo "codename=$CODENAME" >> "$GITHUB_OUTPUT"
+          echo "device=$dev" >> "$GITHUB_OUTPUT"
+          echo "device_names=$names" >> "$GITHUB_OUTPUT"
+          echo "kernel_branch=$branch" >> "$GITHUB_OUTPUT"
+          echo "ota_build=$ota_build" >> "$GITHUB_OUTPUT"
+          echo "ksu_ref=$ksu_ref" >> "$GITHUB_OUTPUT"
+          echo "susfs_ref=$susfs_ref" >> "$GITHUB_OUTPUT"
+          echo "Resolved: codename=$CODENAME device=$dev branch=$branch ota_build=$ota_build"
+
+  kernel:
+    needs: resolve
+    uses: ./.github/workflows/build.yml
+    with:
+      device: ${{ needs.resolve.outputs.device }}
+      kernel_repo: kernel_pixel_6.1
+      kernel_branch: ${{ needs.resolve.outputs.kernel_branch }}
+      device_names: ${{ needs.resolve.outputs.device_names }}
+      lto: ${{ inputs.lto || 'thin' }}
+      ksu_ref: ${{ needs.resolve.outputs.ksu_ref }}
+      susfs: true
+      susfs_ref: ${{ needs.resolve.outputs.susfs_ref }}
+      anykernel: false
+
+  patch_ota:
+    needs: [resolve, kernel]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      CODENAME: ${{ needs.resolve.outputs.codename }}
+      TARGET_DEVICE: ${{ needs.resolve.outputs.device }}
+      TARGET_BRANCH: ${{ needs.resolve.outputs.kernel_branch }}
+      OTA_BUILD: ${{ needs.resolve.outputs.ota_build }}
+      KSU_REF: ${{ needs.resolve.outputs.ksu_ref }}
+      SUSFS_REF: ${{ needs.resolve.outputs.susfs_ref }}
+      AVBROOT_VER: "3.41.1"
+      SECRET_KEY_AVB: ${{ secrets.KEY_AVB }}
+      SECRET_KEY_OTA: ${{ secrets.KEY_OTA }}
+      SECRET_CERT_OTA: ${{ secrets.CERT_OTA }}
+      PASSPHRASE_AVB: ${{ secrets.PASSPHRASE_AVB }}
+      PASSPHRASE_OTA: ${{ secrets.PASSPHRASE_OTA }}
+    steps:
+      - name: Free disk space for OTA patching
+        uses: jlumbroso/free-disk-space@v2.0.0
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          docker-images: true
+          swap-storage: false
+          large-packages: true
+
+      - name: Download built kernel artifact
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ksu-*
+          path: kernel-dist
+
+      - name: Download pinned avbroot v3.41.1
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/avbroot"
+          curl -fsSL -o "$RUNNER_TEMP/avbroot.zip" \
+            "https://github.com/chenxiaolong/avbroot/releases/download/v${AVBROOT_VER}/avbroot-${AVBROOT_VER}-x86_64-unknown-linux-gnu.zip"
+          unzip -q "$RUNNER_TEMP/avbroot.zip" -d "$RUNNER_TEMP/avbroot"
+          chmod +x "$RUNNER_TEMP/avbroot/avbroot"
+          "$RUNNER_TEMP/avbroot/avbroot" --version
+
+      - name: Download official GrapheneOS OTA
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ota"
+          OTA_URL="https://releases.grapheneos.org/${CODENAME}-ota_update-${OTA_BUILD}.zip"
+          echo "Downloading $OTA_URL"
+          curl -fSL -o "$RUNNER_TEMP/ota/stock.zip" "$OTA_URL"
+          ls -lh "$RUNNER_TEMP/ota/stock.zip"
+
+      - name: Patch and verify OTA with avbroot
+        run: |
+          set -euo pipefail
+          AVBROOT="$RUNNER_TEMP/avbroot/avbroot"
+          KDIR="$(find kernel-dist -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+          KSU_VER="$(cat "$KDIR/version.txt")"
+          echo "KSU_VER=$KSU_VER" >> "$GITHUB_ENV"
+
+          KEYS="$RUNNER_TEMP/keys"
+          mkdir -p "$KEYS" out
+          chmod 700 "$KEYS"
+
+          write_pem_or_b64() {
+            local val="$1" dst="$2"
+            if printf '%s' "$val" | grep -q 'BEGIN '; then
+              printf '%s\n' "$val" > "$dst"
+            else
+              printf '%s' "$val" | tr -d '[:space:]' | base64 -d > "$dst"
+            fi
+            chmod 600 "$dst"
+          }
+
+          write_pem_or_b64 "$SECRET_KEY_AVB" "$KEYS/avb.key"
+          write_pem_or_b64 "$SECRET_KEY_OTA" "$KEYS/ota.key"
+          write_pem_or_b64 "$SECRET_CERT_OTA" "$KEYS/ota.crt"
+
+          "$AVBROOT" key encode-avb -k "$KEYS/avb.key" --pass-env-var PASSPHRASE_AVB -o "$KEYS/avb_pkmd.bin"
+
+          OUT_OTA="out/${CODENAME}-ota_update-${OTA_BUILD}-ksu-susfs-${KSU_VER}.zip"
+          ARGS=(
+            ota patch
+            --input "$RUNNER_TEMP/ota/stock.zip"
+            --output "$OUT_OTA"
+            --rootless
+            --key-avb "$KEYS/avb.key"
+            --pass-avb-env-var PASSPHRASE_AVB
+            --key-ota "$KEYS/ota.key"
+            --pass-ota-env-var PASSPHRASE_OTA
+            --cert-ota "$KEYS/ota.crt"
+          )
+
+          REPLACED=()
+          for p in boot dtbo vendor_kernel_boot system_dlkm vendor_dlkm; do
+            if [ -f "$KDIR/$p.img" ]; then
+              ARGS+=(--replace "$p" "$KDIR/$p.img")
+              REPLACED+=("$p")
+            fi
+          done
+          echo "Replacing partitions: ${REPLACED[*]}"
+
+          "$AVBROOT" "${ARGS[@]}"
+
+          echo "Verifying patched OTA signatures..."
+          "$AVBROOT" ota verify \
+            --input "$OUT_OTA" \
+            --public-key-avb "$KEYS/avb_pkmd.bin" \
+            --cert-ota "$KEYS/ota.crt"
+
+          cp "$KEYS/avb_pkmd.bin" out/avb_pkmd.bin
+          ( cd out && sha256sum *.zip avb_pkmd.bin > SHA256SUMS.txt )
+          rm -rf "$KEYS" "$RUNNER_TEMP/ota/stock.zip"
+          ls -lh out/
+
+      - name: Publish signed OTA GitHub Release
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="ota-${CODENAME}-${OTA_BUILD}-susfs-${GITHUB_RUN_NUMBER}"
+          NOTES_FILE="$RUNNER_TEMP/ota-notes.md"
+          cat > "$NOTES_FILE" <<EOF
+          ## Locked-Bootloader Signed OTA (\`${CODENAME}\`, GrapheneOS \`${OTA_BUILD}\`, KernelSU-Next + SUSFS)
+
+          > **Warning / Testing Status:** Verified with \`avbroot v${AVBROOT_VER} ota verify\`, but **untested on locked-bootloader hardware**. Always keep **OEM Unlocking** enabled in Developer Options before locking your bootloader and keep stock images ready.
+
+          - **Device:** \`${CODENAME}\` (\`${TARGET_DEVICE}\`, \`kernel_pixel_6.1\` branch \`${TARGET_BRANCH}\`)
+          - **GrapheneOS OTA build:** \`${OTA_BUILD}\`
+          - **KernelSU-Next:** \`pershoot/KernelSU-Next\` (\`${KSU_REF}\`, UAPI v7)
+          - **SUSFS:** \`simonpunk/susfs4ksu\` (\`${SUSFS_REF}\`)
+          - **avbroot:** \`v${AVBROOT_VER}\` (\`--rootless --replace ...\`)
+
+          ### Install
+          1. Boot into Recovery and sideload the signed OTA zip (\`adb sideload ...\`).
+          2. On first locked-bootloader setup only, flash your public key in fastboot: \`fastboot flash avb_custom_key avb_pkmd.bin\`.
+          3. Never flash AnyKernel3 zips on a locked bootloader.
+          EOF
+          sed -i 's/^          //' "$NOTES_FILE"
+
+          gh release create "$TAG" \
+            --repo "${{ github.repository }}" \
+            --title "$TAG" \
+            --prerelease \
+            --notes-file "$NOTES_FILE" \
+            out/*
